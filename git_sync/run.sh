@@ -78,11 +78,19 @@ echo "$REMOTE_HEADS" | grep -q "refs/heads/${BRANCH}$" && REMOTE_HAS_BRANCH=true
 ensure_gitignore() {
     if [ ! -f .gitignore ]; then
         cp /gitignore.default .gitignore
-        return
+    else
+        # Ajoute les règles par défaut qui manquent (sans toucher aux règles existantes)
+        local line missing=""
+        while IFS= read -r line; do
+            case "$line" in ""|"#"*) continue ;; esac
+            grep -qxF -- "$line" .gitignore || missing="${missing}${line}"$'\n'
+        done < /gitignore.default
+        if [ -n "$missing" ]; then
+            printf '\n# Ajouté par Git Sync\n%s' "$missing" >> .gitignore
+        fi
     fi
-    if ! grep -q "Géré par Git Sync" .gitignore; then
-        { echo ""; cat /gitignore.default; } >> .gitignore
-    fi
+    # Arrête de suivre les fichiers désormais ignorés (ils restent sur le disque)
+    git ls-files -ci --exclude-standard -z | xargs -0 -r git rm -q --cached --
 }
 
 # Garde-fou : refuse de committer quoi que ce soit qui ressemble à un secret

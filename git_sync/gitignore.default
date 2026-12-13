@@ -26,6 +26,7 @@ home-assistant.log*
 
 # Fichiers générés
 .HA_VERSION
+.ha_run.lock
 .uuid
 deps/
 tts/
