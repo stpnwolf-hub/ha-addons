@@ -1,0 +1,42 @@
+# --- Géré par Git Sync : ne jamais versionner les secrets ---
+secrets.yaml
+**/secrets.yaml
+.storage/*
+!.storage/lovelace
+!.storage/lovelace.*
+!.storage/lovelace_dashboards
+!.storage/lovelace_resources
+.cloud/
+.ssh/
+*.pem
+*.key
+*.crt
+known_devices.yaml
+ip_bans.yaml
+
+# Bases de données et journaux
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.log.*
+home-assistant.log*
+
+# Fichiers générés
+.HA_VERSION
+.uuid
+deps/
+tts/
+backups/
+image/
+__pycache__/
+*.pyc
+.cache/
+.esphome/
+esphome/.esphome/
+zigbee2mqtt/
+www/community/
+node_modules/
+.DS_Store

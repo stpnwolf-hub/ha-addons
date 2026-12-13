@@ -1,0 +1,208 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+# Git Sync : synchronise le dossier de configuration de Home Assistant avec GitHub.
+#  1. sauvegarde les modifications faites dans l'UI (commit local)
+#  2. récupère les changements de GitHub (rebase)
+#  3. pousse le tout vers GitHub
+#  4. si des changements sont arrivés de GitHub : vérifie la config, puis recharge ou redémarre
+
+
+
+REPOSITORY=$(bashio::config 'repository')
+BRANCH=$(bashio::config 'branch')
+AFTER_PULL=$(bashio::config 'after_pull')
+CONFIG_DIR=/homeassistant
+KEY=/data/id_ed25519
+KNOWN_HOSTS=/data/known_hosts
+
+PUBKEY=""
+COMMIT=""
+
+# ---------- statut publié dans Home Assistant (sensor.git_sync) ----------
+publish() {
+    local state="$1" message="$2" extra="${3:-}"
+    local payload
+    payload=$(jq -n \
+        --arg state "$state" \
+        --arg message "$message" \
+        --arg commit "$COMMIT" \
+        --arg key "$PUBKEY" \
+        --arg extra "$extra" \
+        --arg time "$(date -Iseconds)" \
+        '{state: $state, attributes: {friendly_name: "Git Sync", icon: "mdi:source-branch", message: $message, commit: $commit, public_key: $key, detail: $extra, last_run: $time}}')
+    curl -sS -o /dev/null -X POST \
+        -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d "$payload" \
+        "http://supervisor/core/api/states/sensor.git_sync" || true
+}
+
+fail() {
+    bashio::log.error "$1"
+    publish "error" "$1" "${2:-}"
+    exit 1
+}
+
+# ---------- clé SSH (générée une seule fois, reste dans l'add-on) ----------
+if [ ! -f "$KEY" ]; then
+    bashio::log.info "Génération de la clé de déploiement"
+    ssh-keygen -t ed25519 -N "" -C "home-assistant-git-sync" -f "$KEY" -q
+fi
+chmod 600 "$KEY"
+PUBKEY=$(cat "${KEY}.pub")
+echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$KNOWN_HOSTS"
+export GIT_SSH_COMMAND="ssh -i ${KEY} -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${KNOWN_HOSTS}"
+bashio::log.info "Clé publique de déploiement : ${PUBKEY}"
+
+git config --global --add safe.directory "$CONFIG_DIR"
+git config --global user.name "Home Assistant"
+git config --global user.email "home-assistant@git-sync.local"
+git config --global init.defaultBranch "$BRANCH"
+git config --global pull.rebase true
+
+cd "$CONFIG_DIR" || fail "Dossier ${CONFIG_DIR} introuvable"
+
+# ---------- accès au dépôt ----------
+if ! REMOTE_HEADS=$(git ls-remote --heads "$REPOSITORY" 2>&1); then
+    if echo "$REMOTE_HEADS" | grep -qiE "permission denied|could not read from remote|not found"; then
+        bashio::log.warning "GitHub refuse l'accès : ajoute la clé publique ci-dessus comme Deploy key (avec Allow write access) au dépôt."
+        publish "waiting_deploy_key" "Ajouter la clé publique comme Deploy key (write) sur GitHub" "$REMOTE_HEADS"
+        exit 1
+    fi
+    fail "Impossible de joindre le dépôt" "$REMOTE_HEADS"
+fi
+REMOTE_HAS_BRANCH=false
+echo "$REMOTE_HEADS" | grep -q "refs/heads/${BRANCH}$" && REMOTE_HAS_BRANCH=true
+
+# ---------- .gitignore : toujours garantir l'exclusion des secrets ----------
+ensure_gitignore() {
+    if [ ! -f .gitignore ]; then
+        cp /gitignore.default .gitignore
+        return
+    fi
+    if ! grep -q "Géré par Git Sync" .gitignore; then
+        { echo ""; cat /gitignore.default; } >> .gitignore
+    fi
+}
+
+# Garde-fou : refuse de committer quoi que ce soit qui ressemble à un secret
+check_no_secrets() {
+    local bad
+    bad=$(git diff --cached --name-only | grep -E '(^|/)secrets\.yaml$|^\.storage/(auth|auth_provider|onboarding|core\.config_entries|cloud|http)|\.db(-wal|-shm)?$|(^|/)\.ssh/|\.pem$|\.key$' || true)
+    if [ -n "$bad" ]; then
+        git reset -q
+        fail "Fichiers sensibles détectés, rien n'a été committé" "$bad"
+    fi
+}
+
+# Exclut les gros fichiers (limite GitHub)
+exclude_big_files() {
+    mkdir -p .git/info
+    find . -path ./.git -prune -o -type f -size +20M -print | sed 's|^\./|/|' >> .git/info/exclude
+}
+
+# ---------- première initialisation ----------
+if [ ! -d .git ]; then
+    bashio::log.info "Initialisation du dépôt Git dans ${CONFIG_DIR}"
+    git init -q -b "$BRANCH"
+    git remote add origin "$REPOSITORY"
+    ensure_gitignore
+    exclude_big_files
+    if [ "$REMOTE_HAS_BRANCH" = true ]; then
+        # Le dépôt distant contient déjà quelque chose : on part de son historique
+        # sans toucher aux fichiers locaux, qui deviennent un commit par-dessus.
+        git fetch -q origin "$BRANCH" || fail "git fetch a échoué"
+        git reset -q --soft "origin/${BRANCH}" 2>/dev/null || git reset -q "origin/${BRANCH}"
+    fi
+    git add -A
+    check_no_secrets
+    git commit -q -m "Import initial de la configuration Home Assistant" || true
+fi
+
+CURRENT_REMOTE=$(git remote get-url origin 2>/dev/null || echo "")
+[ "$CURRENT_REMOTE" = "$REPOSITORY" ] || fail "Le remote origin (${CURRENT_REMOTE}) ne correspond pas à ${REPOSITORY}"
+
+# Si un rebase précédent est resté en plan, on l'annule
+if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
+    git rebase --abort || true
+fi
+
+# ---------- 1. modifications locales (UI) ----------
+ensure_gitignore
+git add -A
+if ! git diff --cached --quiet; then
+    check_no_secrets
+    CHANGED=$(git diff --cached --name-only | head -20 | tr '\n' ' ')
+    git commit -q -m "Modifications faites dans Home Assistant (${CHANGED})"
+    bashio::log.info "Modifications locales sauvegardées : ${CHANGED}"
+fi
+
+# ---------- 2. changements venant de GitHub ----------
+PULLED_FILES=""
+if [ "$REMOTE_HAS_BRANCH" = true ]; then
+    BEFORE=$(git rev-parse HEAD)
+    git fetch -q origin "$BRANCH" || fail "git fetch a échoué"
+    PULLED_FILES=$(git diff --name-only HEAD..."origin/${BRANCH}" -- 2>/dev/null | sort -u | tr '\n' ' ')
+    if [ -n "$(git rev-list HEAD.."origin/${BRANCH}")" ]; then
+        if ! OUT=$(git rebase "origin/${BRANCH}" 2>&1); then
+            git rebase --abort || true
+            CONFLICT_BRANCH="ha-conflit-$(date +%Y%m%d-%H%M%S)"
+            git push -q origin "HEAD:refs/heads/${CONFLICT_BRANCH}" || true
+            fail "Conflit entre les modifs locales et GitHub. Modifs locales poussées sur la branche ${CONFLICT_BRANCH}, rien n'a été appliqué." "$OUT"
+        fi
+        bashio::log.info "Changements récupérés depuis GitHub : ${PULLED_FILES}"
+    fi
+    AFTER=$(git rev-parse HEAD)
+    [ "$BEFORE" = "$AFTER" ] && PULLED_FILES=""
+fi
+
+# ---------- 3. push ----------
+if [ "$REMOTE_HAS_BRANCH" = false ] || [ -n "$(git rev-list "origin/${BRANCH}"..HEAD 2>/dev/null)" ]; then
+    if ! OUT=$(git push -q origin "HEAD:refs/heads/${BRANCH}" 2>&1); then
+        if echo "$OUT" | grep -qiE "permission|denied|read only|write access"; then
+            publish "waiting_deploy_key" "La Deploy key doit avoir « Allow write access »" "$OUT"
+            exit 1
+        fi
+        fail "git push a échoué" "$OUT"
+    fi
+    git fetch -q origin "$BRANCH" || true
+    bashio::log.info "Poussé vers GitHub"
+fi
+
+COMMIT=$(git rev-parse --short HEAD)
+
+# ---------- 4. appliquer ----------
+if [ -z "$PULLED_FILES" ]; then
+    bashio::log.info "Aucun changement venant de GitHub. Commit actuel : ${COMMIT}"
+    publish "ok" "À jour, aucun changement venant de GitHub"
+    exit 0
+fi
+
+bashio::log.info "Vérification de la configuration..."
+if ! bashio::core.check; then
+    # On remet les fichiers dans l'état d'avant, pour qu'un redémarrage imprévu
+    # ne démarre jamais Home Assistant sur une config cassée.
+    BAD=$(git rev-parse --short HEAD)
+    git reset -q --hard "$BEFORE"
+    COMMIT=$(git rev-parse --short HEAD)
+    fail "Nouvelle config INVALIDE (commit ${BAD}) : fichiers remis à l'état précédent, rien n'a été appliqué. Corriger sur GitHub puis relancer." "$PULLED_FILES"
+fi
+
+case "$AFTER_PULL" in
+    restart)
+        bashio::log.info "Config valide, redémarrage de Home Assistant"
+        publish "ok" "Config valide, redémarrage lancé" "$PULLED_FILES"
+        bashio::core.restart
+        ;;
+    reload)
+        bashio::log.info "Config valide, rechargement du YAML"
+        curl -sS -o /dev/null -X POST \
+            -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+            "http://supervisor/core/api/services/homeassistant/reload_all" || true
+        publish "ok" "Config valide et rechargée (un redémarrage peut être nécessaire pour configuration.yaml)" "$PULLED_FILES"
+        ;;
+    *)
+        publish "ok" "Config valide, non appliquée (after_pull: none)" "$PULLED_FILES"
+        ;;
+esac
+exit 0
