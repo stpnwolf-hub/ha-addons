@@ -98,21 +98,24 @@ check_no_secrets() {
 # Exclut les gros fichiers (limite GitHub)
 exclude_big_files() {
     mkdir -p .git/info
-    find . -path ./.git -prune -o -type f -size +20M -print | sed 's|^\./|/|' >> .git/info/exclude
+    find . -path ./.git -prune -o -type f -size +20480k -print 2>/dev/null | sed 's|^\./|/|' >> .git/info/exclude || true
 }
 
 # ---------- première initialisation ----------
 if [ ! -d .git ]; then
     bashio::log.info "Initialisation du dépôt Git dans ${CONFIG_DIR}"
     git init -q -b "$BRANCH"
-    git remote add origin "$REPOSITORY"
+fi
+git remote get-url origin >/dev/null 2>&1 || git remote add origin "$REPOSITORY"
+if ! git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    bashio::log.info "Premier commit de la configuration"
     ensure_gitignore
     exclude_big_files
     if [ "$REMOTE_HAS_BRANCH" = true ]; then
         # Le dépôt distant contient déjà quelque chose : on part de son historique
         # sans toucher aux fichiers locaux, qui deviennent un commit par-dessus.
         git fetch -q origin "$BRANCH" || fail "git fetch a échoué"
-        git reset -q --soft "origin/${BRANCH}" 2>/dev/null || git reset -q "origin/${BRANCH}"
+        git reset -q "origin/${BRANCH}"
     fi
     git add -A
     check_no_secrets
