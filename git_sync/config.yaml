@@ -1,5 +1,5 @@
 name: Git Sync
-version: "1.0.2"
+version: "1.1.0"
 slug: git_sync
 description: Synchronise la config Home Assistant avec un dépôt GitHub (modifs UI vers GitHub, PR mergées vers HA)
 url: https://github.com/stpnwolf-hub/ha-addons
@@ -10,7 +10,7 @@ startup: once
 boot: manual
 init: false
 hassio_api: true
-hassio_role: homeassistant
+hassio_role: manager
 homeassistant_api: true
 map:
   - homeassistant_config:rw
