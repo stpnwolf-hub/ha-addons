@@ -5,6 +5,7 @@
 #  2. récupère les changements de GitHub (rebase)
 #  3. pousse le tout vers GitHub
 #  4. si des changements sont arrivés de GitHub : vérifie la config, puis recharge ou redémarre
+#  5. applique apps.yaml : dépôts de la boutique, apps installées, réglages, démarrage
 
 
 
@@ -41,6 +42,135 @@ fail() {
     bashio::log.error "$1"
     publish "error" "$1" "${2:-}"
     exit 1
+}
+
+# ---------- apps (anciennement add-ons) déclarées dans apps.yaml ----------
+# apps.yaml (dans la config, versionné) décrit les dépôts de la boutique et les apps
+# voulues : Git Sync ajoute les dépôts, installe, règle et démarre les apps.
+# Les valeurs sensibles s'écrivent `!secret nom` et viennent de secrets.yaml (jamais sur GitHub).
+APPS_FILE="${CONFIG_DIR}/apps.yaml"
+SECRETS_FILE="${CONFIG_DIR}/secrets.yaml"
+APPS_SUMMARY=""
+
+sv() { # sv MÉTHODE CHEMIN [JSON] : appel à l'API du Supervisor, renvoie le JSON
+    local method="$1" path="$2" body="${3:-}"
+    if [ -n "$body" ]; then
+        curl -sS -X "$method" -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+            -H "Content-Type: application/json" -d "$body" "http://supervisor${path}"
+    else
+        curl -sS -X "$method" -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" "http://supervisor${path}"
+    fi
+}
+
+sv_ok() { # sv_ok MÉTHODE CHEMIN [JSON] : échoue si le Supervisor répond une erreur
+    local out
+    out=$(sv "$@") || { echo "$out"; return 1; }
+    [ "$(echo "$out" | jq -r '.result // "error"')" = "ok" ] || { echo "$out" | jq -r '.message // .'; return 1; }
+    echo "$out"
+}
+
+apps_note() { APPS_SUMMARY="${APPS_SUMMARY}${1}; "; bashio::log.info "Apps : $1"; }
+
+apply_apps() {
+    [ -f "$APPS_FILE" ] || return 0
+    local json missing name url known slug key info state want_state cur des merged out extra
+
+    # Vérifie que chaque `!secret` existe dans secrets.yaml (sans jamais afficher les valeurs)
+    missing=""
+    for name in $(yq -r '[.. | select(tag == "!secret")] | .[]' "$APPS_FILE"); do
+        if [ ! -f "$SECRETS_FILE" ] || [ "$(yq -r "has(\"${name}\")" "$SECRETS_FILE")" != "true" ]; then
+            missing="${missing}${name} "
+        fi
+    done
+    [ -z "$missing" ] || { APPS_ERROR="Secrets manquants dans secrets.yaml : ${missing}"; return 1; }
+
+    if [ -f "$SECRETS_FILE" ]; then
+        json=$(SECRETS="$SECRETS_FILE" yq -o=json \
+            'load(env(SECRETS)) as $s | (.. | select(tag == "!secret")) |= (. as $k | $s | .[$k])' "$APPS_FILE") \
+            || { APPS_ERROR="apps.yaml illisible"; return 1; }
+    else
+        json=$(yq -o=json '.' "$APPS_FILE") || { APPS_ERROR="apps.yaml illisible"; return 1; }
+    fi
+
+    # 1. dépôts de la boutique
+    known=$(sv GET /store/repositories | jq -r '.data[]?.source' | tr 'A-Z' 'a-z' | sed 's|\.git$||; s|/$||')
+    for url in $(echo "$json" | jq -r '.repositories[]? // empty'); do
+        if ! echo "$known" | grep -qxF "$(echo "$url" | tr 'A-Z' 'a-z' | sed 's|\.git$||; s|/$||')"; then
+            out=$(sv_ok POST /store/repositories "$(jq -n --arg r "$url" '{repository: $r}')") \
+                || { APPS_ERROR="Ajout du dépôt ${url} refusé : ${out}"; return 1; }
+            apps_note "dépôt ajouté ${url}"
+        fi
+    done
+
+    # 2. chaque app : installer, régler, démarrer
+    for key in $(echo "$json" | jq -r '.apps // {} | keys[]'); do
+        # La clé peut être le slug complet (cf6b56a3_linky) ou court (linky)
+        slug=$(sv GET /store | jq -r --arg k "$key" \
+            '[.data.addons[]?.slug | select(. == $k or endswith("_" + $k))] | if length == 1 then .[0] else (map(select(. == $k)) | .[0] // "") end')
+        [ -n "$slug" ] || { APPS_ERROR="App « ${key} » introuvable (ou ambiguë) dans la boutique"; return 1; }
+
+        info=$(sv GET "/addons/${slug}/info" | jq '.data // {}')
+        if [ "$(echo "$info" | jq -r '.version // empty')" = "" ]; then
+            apps_note "installation de ${slug}"
+            out=$(sv_ok POST "/store/addons/${slug}/install") \
+                || { APPS_ERROR="Installation de ${slug} refusée : ${out}"; return 1; }
+            info=$(sv GET "/addons/${slug}/info" | jq '.data // {}')
+        fi
+
+        # Réglages : on fusionne ce qui est déclaré par-dessus les réglages actuels
+        cur=$(echo "$info" | jq '.options // {}')
+        des=$(echo "$json" | jq --arg k "$key" '.apps[$k].options // {}')
+        merged=$(jq -n --argjson c "$cur" --argjson d "$des" '$c * $d')
+        CHANGED_OPTIONS=false
+        if [ "$(jq -n --argjson c "$cur" --argjson m "$merged" '$c == $m')" != "true" ]; then
+            out=$(sv_ok POST "/addons/${slug}/options" "$(jq -n --argjson o "$merged" '{options: $o}')") \
+                || { APPS_ERROR="Réglages de ${slug} refusés : ${out}"; return 1; }
+            CHANGED_OPTIONS=true
+            apps_note "réglages de ${slug} mis à jour"
+        fi
+
+        # Démarrage auto, chien de garde, mise à jour auto (facultatifs)
+        extra=$(echo "$json" | jq --arg k "$key" '.apps[$k] | {boot, watchdog, auto_update} | with_entries(select(.value != null))')
+        if [ "$extra" != "{}" ]; then
+            if [ "$(echo "$info" | jq --argjson e "$extra" '. as $i | $e | to_entries | all(.value == $i[.key])')" != "true" ]; then
+                out=$(sv_ok POST "/addons/${slug}/options" "$extra") \
+                    || { APPS_ERROR="Paramètres de ${slug} refusés : ${out}"; return 1; }
+                apps_note "paramètres de ${slug} mis à jour"
+            fi
+        fi
+
+        # État voulu : started (défaut) ou stopped
+        want_state=$(echo "$json" | jq -r --arg k "$key" '.apps[$k].state // "started"')
+        state=$(sv GET "/addons/${slug}/info" | jq -r '.data.state // "unknown"')
+        if [ "$want_state" = "started" ]; then
+            if [ "$state" != "started" ]; then
+                out=$(sv_ok POST "/addons/${slug}/start") \
+                    || { APPS_ERROR="Démarrage de ${slug} impossible : ${out}"; return 1; }
+                apps_note "${slug} démarrée"
+            elif [ "$CHANGED_OPTIONS" = true ]; then
+                out=$(sv_ok POST "/addons/${slug}/restart") \
+                    || { APPS_ERROR="Redémarrage de ${slug} impossible : ${out}"; return 1; }
+                apps_note "${slug} redémarrée"
+            fi
+        elif [ "$want_state" = "stopped" ] && [ "$state" = "started" ]; then
+            sv_ok POST "/addons/${slug}/stop" >/dev/null || true
+            apps_note "${slug} arrêtée"
+        fi
+    done
+    return 0
+}
+
+# Applique apps.yaml puis publie le statut final
+finish() {
+    local state="$1" message="$2" extra="${3:-}"
+    APPS_ERROR=""
+    if ! apply_apps; then
+        bashio::log.error "Apps : ${APPS_ERROR}"
+        publish "error" "Config OK, mais apps.yaml : ${APPS_ERROR}" "$extra"
+        exit 1
+    fi
+    [ -n "$APPS_SUMMARY" ] && message="${message}. Apps : ${APPS_SUMMARY}"
+    publish "$state" "$message" "$extra"
 }
 
 # ---------- clé SSH (générée une seule fois, reste dans l'add-on) ----------
@@ -185,7 +315,7 @@ COMMIT=$(git rev-parse --short HEAD)
 # ---------- 4. appliquer ----------
 if [ -z "$PULLED_FILES" ]; then
     bashio::log.info "Aucun changement venant de GitHub. Commit actuel : ${COMMIT}"
-    publish "ok" "À jour, aucun changement venant de GitHub"
+    finish "ok" "À jour, aucun changement venant de GitHub"
     exit 0
 fi
 
@@ -202,7 +332,7 @@ fi
 case "$AFTER_PULL" in
     restart)
         bashio::log.info "Config valide, redémarrage de Home Assistant"
-        publish "ok" "Config valide, redémarrage lancé" "$PULLED_FILES"
+        finish "ok" "Config valide, redémarrage lancé" "$PULLED_FILES"
         bashio::core.restart
         ;;
     reload)
@@ -210,10 +340,10 @@ case "$AFTER_PULL" in
         curl -sS -o /dev/null -X POST \
             -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
             "http://supervisor/core/api/services/homeassistant/reload_all" || true
-        publish "ok" "Config valide et rechargée (un redémarrage peut être nécessaire pour configuration.yaml)" "$PULLED_FILES"
+        finish "ok" "Config valide et rechargée (un redémarrage peut être nécessaire pour configuration.yaml)" "$PULLED_FILES"
         ;;
     *)
-        publish "ok" "Config valide, non appliquée (after_pull: none)" "$PULLED_FILES"
+        finish "ok" "Config valide, non appliquée (after_pull: none)" "$PULLED_FILES"
         ;;
 esac
 exit 0

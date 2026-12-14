@@ -31,3 +31,32 @@ public_key, detail, last_run).
 - `repository` : URL SSH du dépôt.
 - `branch` : branche suivie (`main`).
 - `after_pull` : `reload` (défaut), `restart` ou `none`.
+
+## Apps déclarées dans `apps.yaml` (depuis 1.1.0)
+
+Si la config contient un fichier `apps.yaml`, Git Sync l'applique à chaque exécution
+(sans rien toucher si tout est déjà conforme) :
+
+```yaml
+repositories:              # dépôts à ajouter à la boutique d'apps
+  - https://github.com/bokub/ha-linky
+apps:
+  linky:                   # slug court ou complet (cf6b56a3_linky)
+    state: started         # started (défaut) ou stopped
+    boot: auto             # facultatif : auto / manual
+    watchdog: true         # facultatif
+    auto_update: false     # facultatif
+    options:               # réglages de l'app (fusionnés avec les réglages actuels)
+      meters:
+        - prm: "00000000000000"
+          token: !secret linky_token   # valeur lue dans secrets.yaml, jamais sur GitHub
+```
+
+1. ajoute les dépôts manquants ;
+2. installe les apps absentes ;
+3. met à jour les réglages qui diffèrent, puis redémarre l'app si elle tournait ;
+4. démarre ou arrête l'app selon `state`.
+
+Un `!secret` absent de `secrets.yaml` bloque l'étape apps (le statut l'indique) sans
+toucher au reste. Les valeurs des secrets ne sont jamais écrites dans le journal.
+Cette fonction demande le rôle Supervisor `manager`.
