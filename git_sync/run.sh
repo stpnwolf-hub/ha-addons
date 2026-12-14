@@ -120,7 +120,17 @@ apply_apps() {
         # Réglages : on fusionne ce qui est déclaré par-dessus les réglages actuels
         cur=$(echo "$info" | jq '.options // {}')
         des=$(echo "$json" | jq --arg k "$key" '.apps[$k].options // {}')
-        merged=$(jq -n --argjson c "$cur" --argjson d "$des" '$c * $d')
+        # Fusion profonde ; les listes sont fusionnées élément par élément (même position),
+        # pour pouvoir changer un réglage dans une liste sans tout réécrire (ni les secrets).
+        merged=$(jq -n --argjson c "$cur" --argjson d "$des" '
+            def dm(a; b):
+              if (a|type) == "object" and (b|type) == "object" then
+                reduce (b|keys_unsorted[]) as $k (a; .[$k] = dm(a[$k]; b[$k]))
+              elif (a|type) == "array" and (b|type) == "array" and (b|length) > 0 then
+                [range(0; ([a|length, b|length]|max)) as $i |
+                  if $i < (b|length) then dm(a[$i]; b[$i]) else a[$i] end]
+              else b end;
+            dm($c; $d)')
         CHANGED_OPTIONS=false
         if [ "$(jq -n --argjson c "$cur" --argjson m "$merged" '$c == $m')" != "true" ]; then
             out=$(sv_ok POST "/addons/${slug}/options" "$(jq -n --argjson o "$merged" '{options: $o}')") \

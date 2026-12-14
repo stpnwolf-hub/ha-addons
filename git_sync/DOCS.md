@@ -46,7 +46,8 @@ apps:
     boot: auto             # facultatif : auto / manual
     watchdog: true         # facultatif
     auto_update: false     # facultatif
-    options:               # réglages de l'app (fusionnés avec les réglages actuels)
+    options:               # réglages de l'app (fusionnés avec les réglages actuels ;
+                           #  les listes sont fusionnées élément par élément)
       meters:
         - prm: "00000000000000"
           token: !secret linky_token   # valeur lue dans secrets.yaml, jamais sur GitHub
