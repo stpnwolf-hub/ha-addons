@@ -5,6 +5,7 @@
 #  2. récupère les changements de GitHub (rebase)
 #  3. pousse le tout vers GitHub
 #  4. si des changements sont arrivés de GitHub : vérifie la config, puis recharge ou redémarre
+#     (rien n'est rechargé quand seuls des fichiers d'affichage ont changé)
 #  5. applique apps.yaml : dépôts de la boutique, apps installées, réglages, démarrage
 
 
@@ -42,6 +43,33 @@ fail() {
     bashio::log.error "$1"
     publish "error" "$1" "${2:-}"
     exit 1
+}
+
+# ---------- que recharger après une mise en ligne ----------
+# Recharger tout le YAML (homeassistant.reload_all) relance toutes les automatisations :
+# leurs attentes en cours (« depuis 3 min ») et les scripts qui tournent sont perdus.
+# Quand seuls des fichiers d'affichage ont changé, c'est inutile :
+#  - dashboards/ : un tableau de bord YAML est relu tout seul au prochain chargement de la page ;
+#  - www/, tests/, .github/, *.md, .gitignore : rien à relire côté Home Assistant ;
+#  - themes/ : il suffit de recharger les thèmes.
+# Tout autre fichier (packages, automations, configuration.yaml, custom_templates…) : tout recharger.
+# Affiche : tout | themes | rien
+reload_scope() {
+    local f scope=rien
+    for f in $1; do
+        case "$f" in
+            dashboards/*|www/*|tests/*|.github/*|*.md|.gitignore) ;;
+            themes/*) scope=themes ;;
+            *) echo tout; return 0 ;;
+        esac
+    done
+    echo "$scope"
+}
+
+call_service() { # call_service DOMAINE SERVICE : appelle une action de Home Assistant
+    curl -sS -o /dev/null -X POST \
+        -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+        "http://supervisor/core/api/services/${1}/${2}" || true
 }
 
 # ---------- apps (anciennement add-ons) déclarées dans apps.yaml ----------
@@ -346,11 +374,22 @@ case "$AFTER_PULL" in
         bashio::core.restart
         ;;
     reload)
-        bashio::log.info "Config valide, rechargement du YAML"
-        curl -sS -o /dev/null -X POST \
-            -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
-            "http://supervisor/core/api/services/homeassistant/reload_all" || true
-        finish "ok" "Config valide et rechargée (un redémarrage peut être nécessaire pour configuration.yaml)" "$PULLED_FILES"
+        case "$(reload_scope "$PULLED_FILES")" in
+            rien)
+                bashio::log.info "Config valide, seul l'affichage a changé : rien à recharger"
+                finish "ok" "Config valide, affichage seul : rien rechargé (rafraîchir la page pour voir le tableau de bord)" "$PULLED_FILES"
+                ;;
+            themes)
+                bashio::log.info "Config valide, seul l'affichage a changé : rechargement des thèmes"
+                call_service frontend reload_themes
+                finish "ok" "Config valide, affichage seul : thèmes rechargés, règles non touchées" "$PULLED_FILES"
+                ;;
+            *)
+                bashio::log.info "Config valide, rechargement du YAML"
+                call_service homeassistant reload_all
+                finish "ok" "Config valide et rechargée (un redémarrage peut être nécessaire pour configuration.yaml)" "$PULLED_FILES"
+                ;;
+        esac
         ;;
     *)
         finish "ok" "Config valide, non appliquée (after_pull: none)" "$PULLED_FILES"
