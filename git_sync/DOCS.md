@@ -11,6 +11,20 @@ Synchronise le dossier de configuration de Home Assistant avec un dépôt GitHub
    (`after_pull: reload`), redémarre (`restart`) ou ne fait rien (`none`).
    Si la config est invalide, les fichiers sont remis à l'état précédent.
 
+## Ce qui est rechargé (depuis 1.2.0)
+
+Avec `after_pull: reload`, recharger tout le YAML relance toutes les automatisations : leurs
+attentes en cours et les scripts qui tournent sont perdus. Git Sync regarde donc les fichiers
+arrivés de GitHub :
+
+| Fichiers changés | Ce qui est fait |
+|---|---|
+| seulement `dashboards/`, `www/`, `tests/`, `.github/`, `*.md`, `.gitignore` | rien (un tableau de bord YAML est relu au prochain chargement de la page) |
+| les mêmes, plus `themes/` | `frontend.reload_themes` |
+| n'importe quel autre fichier | `homeassistant.reload_all`, comme avant |
+
+La configuration est vérifiée dans tous les cas. `restart` et `none` ne changent pas.
+
 En cas de conflit (même fichier modifié dans l'UI et sur GitHub), rien n'est appliqué et
 les modifs locales sont poussées sur une branche `ha-conflit-...`.
 
