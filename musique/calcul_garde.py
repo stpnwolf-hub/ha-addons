@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import copy
 import json
 import subprocess
 import threading
+import time
 
 from yt_dlp.extractor.youtube import YoutubeIE
 from yt_dlp.extractor.youtube.jsc._builtin.deno import DenoJCP
@@ -181,3 +183,33 @@ def _load_player(self, video_id, player_url, fatal=True):
 if not getattr(YoutubeIE, "_lecteur_garde", False):
     YoutubeIE._load_player = _load_player
     YoutubeIE._lecteur_garde = True
+
+
+# Le réglage du client (une page de music.youtube.com relue à chaque titre), gardé une heure.
+CLIENT_GARDE_S = 3600
+_clients = {}
+_reglage = YoutubeIE._download_ytcfg
+
+
+def _download_ytcfg(self, client, video_id):
+    if client != "web_music":
+        return _reglage(self, client, video_id)
+    cle = (client, self.is_authenticated)
+    garde = _clients.get(cle)
+    if garde and time.monotonic() - garde[0] < CLIENT_GARDE_S:
+        return copy.deepcopy(garde[1])
+    reglage = _reglage(self, client, video_id)
+    if reglage:
+        _clients[cle] = (time.monotonic(), copy.deepcopy(reglage))
+    return reglage
+
+
+def oublie():
+    """Repart de zéro : appelé quand un titre refuse de se préparer."""
+    _clients.clear()
+    _lecteurs.clear()
+
+
+if not getattr(YoutubeIE, "_client_garde", False):
+    YoutubeIE._download_ytcfg = _download_ytcfg
+    YoutubeIE._client_garde = True
