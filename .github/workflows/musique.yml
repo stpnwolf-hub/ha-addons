@@ -1,0 +1,58 @@
+# Fabrique l'image de l'app « Musique » et la range sur ghcr.io. Le mini PC la télécharge au lieu de la fabriquer :
+# une image fabriquée chez lui serait recopiée en entier (environ 750 Mo) dans chaque sauvegarde de Home Assistant.
+# Une demande de fusion fabrique sans publier. Une version déjà publiée n'est jamais remplacée : changer `version`.
+name: Image Musique
+
+on:
+  pull_request:
+    paths: ["musique/**", ".github/workflows/musique.yml"]
+  push:
+    branches: [main]
+    paths: ["musique/**", ".github/workflows/musique.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-musique-${{ github.ref }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Lire la version et le nom de l'image
+        id: app
+        run: |
+          version=$(sed -n 's/^version: "\(.*\)"$/\1/p' musique/config.yaml)
+          image=$(sed -n 's/^image: \(.*\)$/\1/p' musique/config.yaml)
+          test -n "$version" && test -n "$image"
+          echo "ref=$image:$version" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Fabriquer
+        env:
+          REF: ${{ steps.app.outputs.ref }}
+          VERSION: ${{ steps.app.outputs.version }}
+        run: |
+          docker build --platform linux/amd64 -t "$REF" \
+            --label io.hass.version="$VERSION" --label io.hass.arch=amd64 --label io.hass.type=app \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            musique
+      - name: Publier
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          REF: ${{ steps.app.outputs.ref }}
+          JETON: ${{ github.token }}
+        run: |
+          echo "$JETON" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$REF" > /dev/null 2>&1; then
+            echo "$REF est déjà publiée : rien à faire."
+          else
+            docker push "$REF"
+          fi
+          docker logout ghcr.io

@@ -11,5 +11,9 @@ Music Assistant officiel (même image, même version), avec deux ajouts :
 **Premier démarrage** : avec l'option `reprendre_de` (le nom interne de l'app d'origine), les données de celle-ci sont
 recopiées une seule fois. L'arrêter avant (elles utilisent les mêmes ports) et la garder arrêtée : c'est le retour arrière.
 
-**Mettre à jour** : changer la version dans `Dockerfile` et `config.yaml`. À supprimer le jour où Music Assistant garde
+**Image** : fabriquée par GitHub (`.github/workflows/musique.yml`) et téléchargée par le mini PC. Fabriquée sur place, elle
+alourdissait chaque sauvegarde d'environ 750 Mo.
+
+**Mettre à jour** : changer la version dans `Dockerfile` et `config.yaml`, fusionner, attendre que l'image soit publiée,
+puis mettre l'app à jour dans Home Assistant. À supprimer le jour où Music Assistant garde
 lui-même ce calcul.

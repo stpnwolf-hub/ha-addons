@@ -1,6 +1,8 @@
 name: Musique
-version: "2.11.3-1"
+version: "2.11.3-2"
 slug: musique
+# Image fabriquée par GitHub (.github/workflows/musique.yml). Sans cette ligne, elle serait recopiée dans chaque sauvegarde.
+image: ghcr.io/stpnwolf-hub/musique
 description: Music Assistant officiel, qui garde en mémoire le calcul de YouTube et prépare d'avance les titres de la famille
 url: https://github.com/stpnwolf-hub/ha-addons
 arch:
